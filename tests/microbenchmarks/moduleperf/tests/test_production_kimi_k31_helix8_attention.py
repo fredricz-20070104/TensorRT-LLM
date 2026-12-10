@@ -31,7 +31,8 @@ from moduleperf.runner.report import registered_stages
 
 pytestmark = pytest.mark.cpu_only
 
-CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
+CASES = Path(__file__).resolve().parents[1] / "cases"
+CSV_PATH = CASES / "production" / "kimi_k31_helix8_attention.csv"
 CASE_ID = "attention__v2_module__kimi_k31_helix8_sparse_decode_b8_kv8k__generation__time"
 PAIRED_ID = "attention__v2_subgraph__kimi_k31_sparse_decode_b8_kv8k__generation__time"
 
@@ -63,11 +64,13 @@ def test_case_row_matches_schema_and_existing_recipe_shapes():
     with CSV_PATH.open(newline="") as handle:
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
     row = _row()
-    existing_csv = CSV_PATH.parent / "smoke_attention_subgraph.csv"
+    existing_csv = CASES / "smoke_attention_subgraph.csv"
     with existing_csv.open(newline="") as handle:
         existing = next(r for r in csv.DictReader(handle) if r["case_id"] == PAIRED_ID)
-    assert row["case_id"] == CASE_ID == existing["case_id"].replace(
-        "v2_subgraph__kimi_k31_", "v2_module__kimi_k31_helix8_"
+    assert (
+        row["case_id"]
+        == CASE_ID
+        == existing["case_id"].replace("v2_subgraph__kimi_k31_", "v2_module__kimi_k31_helix8_")
     )
     assert (row["impl"], row["recipe"], row["world_size"]) == ("v2_module", prod.RECIPE.name, "8")
     assert (row["model"], row["e2e_case_id"]) == (prod.MODEL, prod.MODEL)
@@ -510,7 +513,11 @@ def test_torchrun_rejects_a_mesh_without_the_helix8_group(monkeypatch, ranks, ra
 
 def _mapping(cp_group, cp_rank, tp_group, tp_size, tp_rank=0):
     return types.SimpleNamespace(
-        rank=3, cp_group=cp_group, cp_rank=cp_rank, tp_group=tp_group, tp_size=tp_size,
+        rank=3,
+        cp_group=cp_group,
+        cp_rank=cp_rank,
+        tp_group=tp_group,
+        tp_size=tp_size,
         tp_rank=tp_rank,
     )
 

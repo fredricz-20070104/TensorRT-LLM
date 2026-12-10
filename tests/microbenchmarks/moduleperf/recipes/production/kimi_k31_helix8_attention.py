@@ -49,7 +49,9 @@ Stages split ``mla_generate`` at its production sub-functions on prestaged inter
 sparse MLA, W_UV, Helix combine) and ``output`` (``_mla_output``).
 
 Launch: the weekly layout, ``torchrun`` 2 nodes x 4 ranks with ``TLLM_DISABLE_MPI=1``, is the
-measured one; an MPI launch (``TLLM_DISABLE_MPI`` unset) uses the ``MpiTopology`` groups.  Under
+measured one and the only one validated on GPU.  An MPI launch (``TLLM_DISABLE_MPI`` unset) takes
+the ``MpiTopology`` groups and the unmodified ``_build_runtime`` (with the MoE latent workspace);
+that branch has not been run on GPU.  Under
 torchrun the ``Mapping`` objects are ``DeviceMeshTopology``: the device mesh is built from the
 repurposed TP8 mapping (pp 1 x MoE TP2 x EP4 x cp 1, the 8 ranks), the production ``TorchDist`` of
 both mappings registers the host process groups for the C++ NCCL communicators (its Ray node
