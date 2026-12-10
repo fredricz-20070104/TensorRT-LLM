@@ -1,0 +1,381 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU tests of the Kimi K3.1 helix8 production attention recipe (``impl=v2_module``)."""
+
+from __future__ import annotations
+
+import csv
+import inspect
+import types
+from pathlib import Path
+
+import pytest
+from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter, AttentionSubgraphAdapter
+from moduleperf.adapters.base import InputPack, ModuleHandle
+from moduleperf.recipes import subgraph
+from moduleperf.recipes.production import kimi_k31_helix8_attention as prod
+from moduleperf.runner.report import registered_stages
+
+pytestmark = pytest.mark.cpu_only
+
+CSV_PATH = (
+    Path(__file__).resolve().parents[1] / "cases" / "production" / "kimi_k31_helix8_attention.csv"
+)
+
+
+def _row(**overrides: str) -> dict[str, str]:
+    with CSV_PATH.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 1
+    row = dict(rows[0])
+    row.update(overrides)
+    return row
+
+
+def test_recipe_is_registered_as_production_module():
+    recipe = subgraph.get_recipe("attention", "kimi_k31_helix8_attention_module")
+    assert recipe is prod.RECIPE
+    assert subgraph.load_impl("attention", recipe.name) is prod
+    assert recipe.impl == "v2_module"
+    assert recipe.weight_semantics == "production_loader_synthetic"
+    assert recipe.stages == ("projection", "attention", "output")
+    assert recipe.import_path == prod.__name__
+    for fn in ("validate", "build", "make_inputs", "chain", "stages"):
+        assert callable(getattr(prod, fn))
+
+
+def test_case_row_matches_schema_and_existing_recipe_shapes():
+    from moduleperf.specs import ATTENTION_CSV_COLUMNS
+
+    with CSV_PATH.open(newline="") as handle:
+        assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
+    row = _row()
+    existing_csv = CSV_PATH.parents[1] / "smoke_attention_subgraph.csv"
+    with existing_csv.open(newline="") as handle:
+        existing = next(
+            r for r in csv.DictReader(handle) if r["recipe"] == "kimi_k31_sparse_decode"
+        )
+    assert row["case_id"] == existing["case_id"].replace(
+        "v2_subgraph__kimi_k31_", "v2_module__kimi_k31_helix8_"
+    )
+    assert (row["impl"], row["recipe"], row["world_size"]) == ("v2_module", prod.RECIPE.name, "8")
+    assert (row["model"], row["e2e_case_id"]) == (prod.MODEL, prod.MODEL)
+    # Multi-node rows run in process: the per-candidate relauncher is single-node.
+    assert row["isolation"] == "inproc"
+    ignored = {"case_id", "impl", "model", "recipe", "world_size", "isolation", "e2e_case_id"}
+    ignored.add("notes")
+    assert {k: v for k, v in row.items() if k not in ignored} == {
+        k: v for k, v in existing.items() if k not in ignored
+    }
+
+
+def test_row_validates_through_module_adapter():
+    case = AttentionModuleAdapter().validate_row(_row())
+    assert case.impl == "v2_module"
+    assert case.provenance["weight_semantics"] == "production_loader_synthetic"
+    assert registered_stages(case) == ["projection", "attention", "output"]
+
+
+def test_subgraph_adapter_rejects_production_recipe():
+    with pytest.raises(ValueError, match="impl=v2_module"):
+        AttentionSubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"num_heads": "96"}, "num_heads=128"),
+        ({"world_size": "1"}, "world_size=8"),
+        ({"phase": "context"}, "generation"),
+        ({"num_contexts": "1"}, "generation-only"),
+        ({"num_cached_tokens": "1000"}, "2048"),
+        ({"predicted_tokens_per_seq": "2"}, "one token"),
+        ({"model": "kimi_k31_pro_mxfp4__sm_10x__default"}, "model="),
+        ({"dtype": "float16"}, "bfloat16"),
+    ],
+)
+def test_non_production_geometry_is_rejected(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        AttentionModuleAdapter().validate_row(_row(**overrides))
+
+
+def _reference_local_len(global_len, tpb, cp, rank):
+    """Count the tokens of each page owned by ``rank`` (page g on rank g % cp)."""
+    return sum(
+        min(tpb, global_len - page * tpb)
+        for page in range(-(-global_len // tpb))
+        if page % cp == rank
+    )
+
+
+@pytest.mark.parametrize("global_len", [0, 1, 63, 64, 511, 512, 513, 8191, 8192, 10000])
+def test_helix_local_len_is_round_robin_pages(global_len):
+    for rank in range(prod.HELIX_CP):
+        assert prod.helix_local_len(global_len, 64, prod.HELIX_CP, rank) == _reference_local_len(
+            global_len, 64, prod.HELIX_CP, rank
+        )
+
+
+def test_step_plan_states_each_ranks_helix_share():
+    case = AttentionModuleAdapter().validate_row(_row())
+    plans = [prod.step_plan(case, rank) for rank in range(prod.WORLD_SIZE)]
+    # The new token (position 8191) is on page 127, owned by CP rank 127 % 8 = 7.
+    assert {p["active_rank"] for p in plans} == {7}
+    assert [p["inactive"] for p in plans] == [True] * 7 + [False]
+    assert [p["local_cached_tokens"] for p in plans] == [1024] * 7 + [1023]
+    plan = plans[0]
+    assert (plan["batch"], plan["kv_len"], plan["cached_tokens"], plan["position"]) == (
+        8,
+        8192,
+        8191,
+        8191,
+    )
+    assert (plan["pages_per_request"], plan["local_pages_per_request"]) == (128, 16)
+    assert plan["max_seq_len"] == 8192
+    assert sum(p["local_cached_tokens"] for p in plans) == plan["cached_tokens"]
+
+
+def test_text_config_is_one_mla_layer_of_the_target_constants():
+    modeling = types.SimpleNamespace(
+        _K31={"hidden_size": 7168, "num_attention_heads": 96, "num_hidden_layers": 93},
+        _K31_KDA={"num_heads": 96, "head_dim": 128, "short_conv_kernel_size": 4},
+        _K31_DSA={
+            "index_num_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "index_rope_dim": 0,
+        },
+    )
+    cfg = prod.text_config(modeling, 8192)
+    assert cfg["num_hidden_layers"] == 1 and cfg["max_position_embeddings"] == 8192
+    assert cfg["linear_attn_config"]["full_attn_layers"] == [prod.LAYER_IDX + 1]
+    assert cfg["linear_attn_config"]["kda_layers"] == []
+    assert cfg["dsa_config"]["dsa_layers"] == [prod.LAYER_IDX + 1]
+    assert cfg["dsa_config"]["index_topk"] == prod.GEOMETRY["index_topk"]
+    assert cfg["dsa_config"]["index_num_heads"] == prod.GEOMETRY["index_n_heads"]
+
+
+_DIMS = types.SimpleNamespace(
+    hidden=16, q_lora=6, kv_lora=8, rope=2, nope=3, v_dim=4, index_heads=2, index_dim=5
+)
+
+
+def test_checkpoint_shapes_are_unsharded_export_shapes():
+    prefix = "language_model.model.layers.0."
+    shape = prod.checkpoint_shape
+    assert shape(prefix + "self_attn.kv_a_proj_with_mqa.weight", _DIMS) == (10, 16)
+    assert shape(prefix + "self_attn.q_b_proj.weight", _DIMS) == (96 * 5, 6)
+    assert shape(prefix + "self_attn.kv_b_proj.weight", _DIMS) == (96 * 7, 8)
+    # g / o hold all 96 heads; fill_table cuts this rank's 12.
+    assert shape(prefix + "self_attn.g_proj.weight", _DIMS) == (96 * 4, 16)
+    assert shape(prefix + "self_attn.o_proj.weight", _DIMS) == (16, 96 * 4)
+    assert shape(prefix + "self_attn.indexer.weights_proj.weight", _DIMS) == (2, 16)
+    assert shape(prefix + "self_attention_res_proj.weight", _DIMS) == (1, 16)
+    with pytest.raises(KeyError, match="no synthetic shape"):
+        shape(prefix + "block_sparse_moe.gate.weight", _DIMS)
+
+
+def test_synthetic_checkpoint_is_bf16_in_checkpoint_shapes():
+    torch = pytest.importorskip("torch")
+    prefix = "language_model.model.layers.0."
+    keys = {prefix + "self_attn.q_a_layernorm.weight", prefix + "self_attn.indexer.k_norm.bias"}
+    keys.add(prefix + "self_attn.indexer.wk.weight")
+    weights = prod.synthetic_checkpoint(torch, keys, _DIMS, torch.Generator().manual_seed(0))
+    assert set(weights) == keys
+    assert all(t.dtype == torch.bfloat16 for t in weights.values())
+    assert weights[prefix + "self_attn.indexer.wk.weight"].shape == (5, 16)
+    norm = weights[prefix + "self_attn.q_a_layernorm.weight"].float()
+    assert abs(float(norm.mean()) - 1.0) < 0.2
+
+
+_PRODUCTION_SOURCE = """
+class DecodeTarget:
+    def forward(self, attn_metadata):
+        rt.dsa_pools.bind(attn_metadata.kv_cache_manager)
+        ks_ws=_key_shard_ws(self.core.tp_mapping, attn_metadata)
+        st = _build_step_args(attn_metadata, spec_metadata, rt.dsa_pools, decode=True)
+        o = mla_generate(L.mla, i, x, st, rt)
+
+def mla_generate(L, i, x, st, rt):
+    qr, latent = _mla_project(L, x, st, rt)
+    q = rubin_linear(qr, L.q_b, False)
+    k8, ks, w = _idx_keys(L, x)
+    q8, qs = _idx_queries(L, qr)
+    _idx_insert(i, k8[:n], ks[:n], n, st, rt)
+    w = rubin_idx_weights(w, qs, _IDX_WEIGHT_SCALE)
+    out, gate = _mla_generation(L, i, x, q[:n], latent[:n], q8, w, bufs, st, rt)
+    return _mla_output(L, x, out, n, gate)
+
+def _mla_generation(L, i, x, q, latent, q8, w, bufs, st, rt):
+    mask = _mla_helix_mask(rows, st)
+    out = rubin_dflash2_helix_combine(partial_v, stats, rt.cp_mapping, 96, 128, mask)
+"""
+
+
+def _fake_modeling(source: str):
+    namespace: dict = {}
+    exec(compile(source, "<fake_helix8>", "exec"), namespace)  # noqa: S102
+    return types.SimpleNamespace(**namespace)
+
+
+def _patch_getsource(monkeypatch, modeling, source):
+    parts = {
+        modeling.DecodeTarget.forward: source.split("def mla_generate")[0],
+        modeling.mla_generate: "def mla_generate"
+        + source.split("def mla_generate")[1].split("def _mla_generation")[0],
+        modeling._mla_generation: "def _mla_generation" + source.split("def _mla_generation")[1],
+    }
+    monkeypatch.setattr(inspect, "getsource", lambda fn: parts[fn])
+
+
+def test_check_composition_accepts_production_shape(monkeypatch):
+    modeling = _fake_modeling(_PRODUCTION_SOURCE)
+    _patch_getsource(monkeypatch, modeling, _PRODUCTION_SOURCE)
+    prod.check_composition(modeling)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        (
+            "o = mla_generate(L.mla, i, x, st, rt)",
+            "o = mla_decode(L.mla, i, x, st, rt)",
+            "mla_generate",
+        ),
+        ("_build_step_args(", "_step_args(", "_build_step_args"),
+        ("= _mla_generation(L, i, x,", "= _mla_sparse(L, i, x,", "_mla_generation"),
+        ("_idx_insert(i,", "_idx_write(i,", "_idx_insert"),
+        ("rubin_dflash2_helix_combine(", "helix_combine(", "rubin_dflash2_helix_combine"),
+        ("_mla_helix_mask(", "_mask(", "_mla_helix_mask"),
+    ],
+)
+def test_check_composition_fails_on_renamed_production_call(monkeypatch, old, new, match):
+    source = _PRODUCTION_SOURCE.replace(old, new)
+    modeling = _fake_modeling(source)
+    _patch_getsource(monkeypatch, modeling, source)
+    with pytest.raises(RuntimeError, match=match):
+        prod.check_composition(modeling)
+
+
+def _handle(modeling, st, layer="L"):
+    state = {
+        "recipe": prod.RECIPE.name,
+        "layer": layer,
+        "rt": "rt",
+        "st": st,
+        "device": "cpu",
+    }
+    return ModuleHandle(module=modeling, state=state, introspection={})
+
+
+def test_chain_calls_production_mla_generate():
+    calls = []
+
+    def mla_generate(L, i, x, st, rt):
+        calls.append((L, i, x, st, rt))
+        return "y"
+
+    modeling = types.SimpleNamespace(mla_generate=mla_generate)
+    inputs = InputPack(tensors={"hidden_states": "x"}, metadata={}, seed=0)
+    call = prod.chain(_handle(modeling, "st"), inputs)
+    assert calls == []
+    assert call() == "y"
+    assert calls == [("L", prod.LAYER_IDX, "x", "st", "rt")]
+
+
+class _Rows(list):
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            return f"{list.__getitem__(self, 0)}[:{item.stop}]"
+        return list.__getitem__(self, item)
+
+
+def _fake_stage_modeling(log):
+    def mla_project(L, x, st, rt):
+        log.append(("project", L, x))
+        return "qr", _Rows(["latent"])
+
+    def rubin_linear(a, w, bias):
+        log.append(("linear", a, w))
+        return _Rows(["q"])
+
+    def idx_keys(L, x):
+        log.append(("idx_keys", x))
+        return _Rows(["k8"]), _Rows(["ks"]), "w0"
+
+    def idx_queries(L, qr):
+        log.append(("idx_queries", qr))
+        return "q8", "qs"
+
+    def idx_insert(i, k8, ks, n, st, rt):
+        log.append(("idx_insert", i, k8, ks, n))
+
+    def idx_weights(w, qs, scale):
+        log.append(("idx_weights", w, qs, scale))
+        return "w"
+
+    def mla_generation(L, i, x, q, latent, q8, w, bufs, st, rt):
+        log.append(("generation", i, q, latent, q8, w, len(bufs)))
+        return "out", None
+
+    def mla_output(L, x, out, n, gate):
+        log.append(("output", out, n, gate))
+        return "y"
+
+    return types.SimpleNamespace(
+        _mla_project=mla_project,
+        rubin_linear=rubin_linear,
+        _idx_keys=idx_keys,
+        _idx_queries=idx_queries,
+        _idx_insert=idx_insert,
+        rubin_idx_weights=idx_weights,
+        _IDX_WEIGHT_SCALE=0.5,
+        _mla_generation=mla_generation,
+        _mla_output=mla_output,
+        _MLA_PAD_HEADS=4,
+        _MLA_LATENT=3,
+    )
+
+
+def test_stages_call_production_sub_functions_on_staged_intermediates(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    log = []
+    modeling = _fake_stage_modeling(log)
+    st = types.SimpleNamespace(num_tokens=8, num_contexts=0, num_generations=8)
+    x = torch.zeros(8, 2)
+    inputs = InputPack(tensors={"hidden_states": x}, metadata={}, seed=0)
+    layer = types.SimpleNamespace(q_b="L.q_b")
+    staged = prod.stages(_handle(modeling, st, layer), inputs)
+    assert tuple(stage.name for stage in staged) == prod.RECIPE.stages
+    projection_calls = [
+        ("project", layer, x),
+        ("linear", "qr", "L.q_b"),
+        ("idx_keys", x),
+        ("idx_queries", "qr"),
+        ("idx_insert", prod.LAYER_IDX, "k8[:8]", "ks[:8]", 8),
+        ("idx_weights", "w0", "qs", 0.5),
+    ]
+    generation = ("generation", prod.LAYER_IDX, "q[:8]", "latent[:8]", "q8", "w", 6)
+    # Staging ran the projection and the attention once.
+    assert [entry[0] for entry in log] == [c[0] for c in projection_calls] + ["generation"]
+    log.clear()
+    projection, attention, output = (stage.call for stage in staged)
+    projection()
+    attention()
+    assert output() == "y"
+    assert log[: len(projection_calls)] == projection_calls
+    assert log[-2] == generation
+    assert log[-1] == ("output", "out", 8, None)
