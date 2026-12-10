@@ -24,6 +24,17 @@ sparse MLA over this rank's FP8 latent pages, W_UV, the Helix combine (all-to-al
 heads' partials over the 8 CP ranks, LSE merge, the helix mask), the sigmoid gate and this rank's
 ``o_proj`` partial.
 
+Communication is the deployed one: the mapping carries the VR200 helix8 generation server's
+``cp_config`` (``CP_CONFIG``: ``use_nccl_for_alltoall: false``, ``fifo_version: 2``,
+``tokens_per_block: 128``), so the Helix combine runs the MNNVL FIFO all-to-all
+(``HelixAllToAllNative.alltoall_native`` + ``helix_post_process_native``) and the decode Top-K takes
+the key-sharded merge (``_helix_key_shard_served`` needs the MNNVL exchange).  ``build()`` creates
+the FIFO's CP communicator (``init_helix_cp_comm``, as ``init_pp_comm`` does) and its MNNVL
+workspace (``HelixAllToAllNative.get``) eagerly; the row's ``actual_config`` records
+``helix_alltoall`` and the FIFO's version, communicator and workspace size.
+``cp_config.tokens_per_block`` is the context-to-generation hand-off granularity, which a
+generation step does not read; the KV pages stay at the row's 64 tokens, the key-shard page size.
+
 The holder is the smallest production core: the target's ``weights.dims`` over a one-layer K3.1 text
 config (its only layer, index ``LAYER_IDX`` = 0, is the MLA + DSA layer) with the helix mapping
 (world 8, CP 8 HELIX, MoE TP2 x EP4), its MLA and mix rows of ``weights.w1_rows`` filled through the
@@ -48,10 +59,11 @@ Stages split ``mla_generate`` at its production sub-functions on prestaged inter
 ``rubin_idx_weights``), ``attention`` (``_mla_generation``: query absorption + RoPE, Top-K,
 sparse MLA, W_UV, Helix combine) and ``output`` (``_mla_output``).
 
-Launch: the weekly layout, ``torchrun`` 2 nodes x 4 ranks with ``TLLM_DISABLE_MPI=1``, is the
-measured one and the only one validated on GPU.  An MPI launch (``TLLM_DISABLE_MPI`` unset) takes
-the ``MpiTopology`` groups and the unmodified ``_build_runtime`` (with the MoE latent workspace);
-that branch has not been run on GPU.  Under
+Launch: both launches are validated on GPU.  The weekly layout, ``torchrun`` 2 nodes x 4 ranks
+with ``TLLM_DISABLE_MPI=1``, builds the FIFO communicator on the CP ``ProcessGroup``.  An MPI
+launch (``srun --mpi=pmix``, ``TLLM_DISABLE_MPI`` unset, ``--launcher external``) takes the
+``MpiTopology`` groups, an MPI-split FIFO communicator and the unmodified ``_build_runtime`` (with
+the MoE latent workspace).  Under
 torchrun the ``Mapping`` objects are ``DeviceMeshTopology``: the device mesh is built from the
 repurposed TP8 mapping (pp 1 x MoE TP2 x EP4 x cp 1, the 8 ranks), the production ``TorchDist`` of
 both mappings registers the host process groups for the C++ NCCL communicators (its Ray node
@@ -92,6 +104,14 @@ ROLE = "generation"
 LAYER_IDX = 0
 #: Query heads every helix rank computes; the MLA kernel pads them to ``GEOMETRY["num_heads"]``.
 MODEL_HEADS = 96
+#: The deployed helix8 generation server's ``cp_config`` past ``cp_type`` (the VR200 Kimi K3 helix8
+#: MoE TP2 x EP4 disaggregated config under ``tests/scripts/perf/disaggregated/``; no K3.1 helix8
+#: serving config exists): the MNNVL FIFO all-to-all, version 2, not NCCL.
+CP_CONFIG: Mapping[str, Any] = {
+    "fifo_version": 2,
+    "tokens_per_block": 128,
+    "use_nccl_for_alltoall": False,
+}
 
 RECIPE = register(
     SubgraphRecipe(
@@ -353,10 +373,42 @@ def _helix_mapping(ctx: Any) -> Any:
         tp_size=1,
         pp_size=1,
         cp_size=HELIX_CP,
-        cp_config={"cp_type": CpType.HELIX},
+        cp_config={"cp_type": CpType.HELIX, **CP_CONFIG},
         moe_tp_size=MOE_TP_SIZE,
         moe_ep_size=MOE_EP_SIZE,
     )
+
+
+def _helix_fifo(mapping: Any) -> dict[str, Any]:
+    """Build the Helix FIFO all-to-all's communicator and MNNVL workspace as the engine does.
+
+    ``init_pp_comm`` calls ``init_helix_cp_comm`` at model init; ``HelixAllToAllNative.get`` is the
+    allocation the Helix combine's first call makes, done here eagerly so it is not inside the
+    harness's graph capture.  Collective over the CP group.
+    """
+    import torch
+
+    from tensorrt_llm._torch.distributed import HelixAllToAllNative
+    from tensorrt_llm._torch.distributed.mnnvl_memory import HelixCpMnnvlMemory, init_helix_cp_comm
+
+    if mapping.cp_config.get("use_nccl_for_alltoall", True):
+        raise RuntimeError(f"{RECIPE.name}: the helix mapping selects the NCCL all-to-all")
+    init_helix_cp_comm(mapping)
+    helix = HelixAllToAllNative.get(mapping)
+    comm = HelixCpMnnvlMemory.get_comm(mapping)
+    if comm.Get_size() != HELIX_CP:
+        raise RuntimeError(
+            f"{RECIPE.name}: the helix FIFO communicator has {comm.Get_size()} ranks"
+        )
+    torch.cuda.synchronize()
+    return {
+        "transport": "fifo",
+        "fifo_version": int(mapping.cp_config.get("fifo_version", 2)),
+        "communicator": type(comm).__name__,
+        "workspace_bytes": int(
+            helix.workspace_tensor.numel() * helix.workspace_tensor.element_size()
+        ),
+    }
 
 
 def _cluster_info(dist_self: Any) -> list[tuple[str, int]]:
@@ -584,6 +636,9 @@ def build(run: Any, ctx: Any) -> Any:
     else:
         rt = modeling._build_runtime(core)
         launch["moe_latent_ar_workspace"] = "built"
+    helix_fifo = _helix_fifo(rt.cp_mapping)
+    launch["helix_alltoall"] = helix_fifo["transport"]
+    launch.update({f"helix_fifo_{k}": v for k, v in helix_fifo.items() if k != "transport"})
 
     manager = hooks.kv_cache_manager_cls(
         # A placeholder KDA layer the attention never reads; its heads / groups split over the
@@ -706,8 +761,10 @@ def build(run: Any, ctx: Any) -> Any:
                 "cp_rank": cp_mapping.cp_rank,
                 "cp_type": "HELIX",
                 "helix_alltoall": "nccl"
-                if cp_mapping.cp_config.get("use_nccl_for_alltoall", True)
+                if rt.cp_mapping.cp_config.get("use_nccl_for_alltoall", True)
                 else "fifo",
+                "cp_config": {k: str(v) for k, v in rt.cp_mapping.cp_config.items()},
+                "helix_fifo": helix_fifo,
                 "tp_size_repurposed": core.tp_mapping.tp_size,
                 "cp_group": list(rt.cp_mapping.cp_group),
                 **launch,

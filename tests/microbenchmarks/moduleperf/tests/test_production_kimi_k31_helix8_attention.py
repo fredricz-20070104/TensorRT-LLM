@@ -557,3 +557,86 @@ def test_torchrun_runtime_fails_when_attention_reads_the_latent_workspace(monkey
     modeling = _latent_ws_modeling(monkeypatch, "return rt.moe_comm.latent_ws")
     with pytest.raises(RuntimeError, match="latent workspace"):
         prod._runtime_without_latent_ws(modeling, "core")
+
+
+def _fake_modules(monkeypatch, **modules):
+    for name in ("tensorrt_llm", "tensorrt_llm._torch"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    for name, attrs in modules.items():
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_helix_mapping_carries_the_deployed_fifo_cp_config(monkeypatch):
+    torch = pytest.importorskip("torch")
+    cp_type = types.SimpleNamespace(HELIX="HELIX")
+    _fake_modules(
+        monkeypatch,
+        **{"tensorrt_llm.mapping": {"CpType": cp_type, "Mapping": types.SimpleNamespace}},
+    )
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    mapping = prod._helix_mapping(types.SimpleNamespace(rank=5))
+    assert mapping.cp_config == {
+        "cp_type": "HELIX",
+        "fifo_version": 2,
+        "tokens_per_block": 128,
+        "use_nccl_for_alltoall": False,
+    }
+    assert (mapping.world_size, mapping.rank, mapping.cp_size, mapping.tp_size) == (8, 5, 8, 1)
+    assert (mapping.moe_tp_size, mapping.moe_ep_size, mapping.gpus_per_node) == (2, 4, 4)
+
+
+def _fake_helix_fifo(monkeypatch, comm_size=8):
+    torch = pytest.importorskip("torch")
+    calls = []
+
+    class _Native:
+        @staticmethod
+        def get(mapping):
+            calls.append(("get", mapping))
+            return types.SimpleNamespace(workspace_tensor=torch.zeros(16, dtype=torch.int64))
+
+    class _Memory:
+        @staticmethod
+        def get_comm(mapping):
+            return types.SimpleNamespace(Get_size=lambda: comm_size)
+
+    _fake_modules(
+        monkeypatch,
+        **{
+            "tensorrt_llm._torch.distributed": {"HelixAllToAllNative": _Native},
+            "tensorrt_llm._torch.distributed.mnnvl_memory": {
+                "HelixCpMnnvlMemory": _Memory,
+                "init_helix_cp_comm": lambda mapping: calls.append(("comm", mapping)),
+            },
+        },
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    return calls
+
+
+def test_helix_fifo_builds_the_communicator_then_the_workspace(monkeypatch):
+    calls = _fake_helix_fifo(monkeypatch)
+    mapping = types.SimpleNamespace(cp_config={"use_nccl_for_alltoall": False, "fifo_version": 2})
+    info = prod._helix_fifo(mapping)
+    assert calls == [("comm", mapping), ("get", mapping)]
+    assert info == {
+        "transport": "fifo",
+        "fifo_version": 2,
+        "communicator": "SimpleNamespace",
+        "workspace_bytes": 128,
+    }
+
+
+@pytest.mark.parametrize(
+    ("cp_config", "comm_size", "match"),
+    [
+        ({"cp_type": "HELIX"}, 8, "NCCL all-to-all"),
+        ({"use_nccl_for_alltoall": False}, 4, "4 ranks"),
+    ],
+)
+def test_helix_fifo_rejects_nccl_or_a_wrong_group(monkeypatch, cp_config, comm_size, match):
+    _fake_helix_fifo(monkeypatch, comm_size)
+    with pytest.raises(RuntimeError, match=match):
+        prod._helix_fifo(types.SimpleNamespace(cp_config=cp_config))
