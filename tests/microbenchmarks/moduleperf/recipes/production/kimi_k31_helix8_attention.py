@@ -24,13 +24,14 @@ sparse MLA over this rank's FP8 latent pages, W_UV, the Helix combine (all-to-al
 heads' partials over the 8 CP ranks, LSE merge, the helix mask), the sigmoid gate and this rank's
 ``o_proj`` partial.
 
-The holder is the smallest production core: the target's ``weights.dims`` over a one-layer K3.1
-text config (its only layer, index ``LAYER_IDX`` = 0, is the MLA + DSA layer) with the helix
-mapping (world 8, CP 8 HELIX, MoE TP2 x EP4), its MLA and mix rows of ``weights.w1_rows`` filled
-through the production ``weights.fill_table`` from synthetic BF16 checkpoint tensors (Q-A / KV-A
-fusion, KV-B regroup, the indexer's wk / weights_proj concatenation and FP32 casts), the
-production ``_layer_views`` / ``_build_runtime`` (the TP8 all-reduce / Lamport workspaces, the MoE
-latent workspace under MPI, streams, identity RoPE table, the CP mapping) and the step state of ``DecodeTarget.forward``: ``rt.dsa_pools.bind``, ``_key_shard_ws`` and
+The holder is the smallest production core: the target's ``weights.dims`` over a one-layer K3.1 text
+config (its only layer, index ``LAYER_IDX`` = 0, is the MLA + DSA layer) with the helix mapping
+(world 8, CP 8 HELIX, MoE TP2 x EP4), its MLA and mix rows of ``weights.w1_rows`` filled through the
+production ``weights.fill_table`` from synthetic BF16 checkpoint tensors (Q-A / KV-A fusion, KV-B
+regroup, the indexer's wk / weights_proj concatenation and FP32 casts), the production
+``_layer_views`` / ``_build_runtime`` (the TP8 all-reduce / Lamport workspaces, the MoE latent
+workspace under MPI, streams, identity RoPE table, the CP mapping) and the step state of
+``DecodeTarget.forward``: ``rt.dsa_pools.bind``, ``_key_shard_ws`` and
 ``_build_step_args(decode=True)``.  The layer-0 MLP rows are left out (``moe_layers`` and
 ``dense_layers`` emptied), so no MLP weight is read.
 
