@@ -576,11 +576,13 @@ def build(run: Any, ctx: Any) -> Any:
         launch["moe_latent_ar_workspace"] = "built"
 
     manager = hooks.kv_cache_manager_cls(
+        # A placeholder KDA layer the attention never reads; its heads / groups split over the
+        # helix ranks (``_mamba_effective_tp_size``), so they are a multiple of WORLD_SIZE.
         mamba_params=MambaKVCacheParams(
             state_size=8,
             conv_kernel=4,
-            num_heads=4,
-            n_groups=4,
+            num_heads=WORLD_SIZE,
+            n_groups=WORLD_SIZE,
             head_dim=8,
             mamba_layer_mask=[False, True],
             target_full_attention_layer_mask=[True, False],
