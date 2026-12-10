@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import inspect
+import sys
 import types
 from pathlib import Path
 
@@ -30,14 +31,14 @@ from moduleperf.runner.report import registered_stages
 
 pytestmark = pytest.mark.cpu_only
 
-CSV_PATH = (
-    Path(__file__).resolve().parents[1] / "cases" / "production" / "kimi_k31_helix8_attention.csv"
-)
+CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
+CASE_ID = "attention__v2_module__kimi_k31_helix8_sparse_decode_b8_kv8k__generation__time"
+PAIRED_ID = "attention__v2_subgraph__kimi_k31_sparse_decode_b8_kv8k__generation__time"
 
 
 def _row(**overrides: str) -> dict[str, str]:
     with CSV_PATH.open(newline="") as handle:
-        rows = list(csv.DictReader(handle))
+        rows = [r for r in csv.DictReader(handle) if r["recipe"] == prod.RECIPE.name]
     assert len(rows) == 1
     row = dict(rows[0])
     row.update(overrides)
@@ -62,12 +63,10 @@ def test_case_row_matches_schema_and_existing_recipe_shapes():
     with CSV_PATH.open(newline="") as handle:
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
     row = _row()
-    existing_csv = CSV_PATH.parents[1] / "smoke_attention_subgraph.csv"
+    existing_csv = CSV_PATH.parent / "smoke_attention_subgraph.csv"
     with existing_csv.open(newline="") as handle:
-        existing = next(
-            r for r in csv.DictReader(handle) if r["recipe"] == "kimi_k31_sparse_decode"
-        )
-    assert row["case_id"] == existing["case_id"].replace(
+        existing = next(r for r in csv.DictReader(handle) if r["case_id"] == PAIRED_ID)
+    assert row["case_id"] == CASE_ID == existing["case_id"].replace(
         "v2_subgraph__kimi_k31_", "v2_module__kimi_k31_helix8_"
     )
     assert (row["impl"], row["recipe"], row["world_size"]) == ("v2_module", prod.RECIPE.name, "8")
@@ -221,6 +220,17 @@ def mla_generate(L, i, x, st, rt):
 def _mla_generation(L, i, x, q, latent, q8, w, bufs, st, rt):
     mask = _mla_helix_mask(rows, st)
     out = rubin_dflash2_helix_combine(partial_v, stats, rt.cp_mapping, 96, 128, mask)
+
+class KimiK31ProNvfp4Sm107Helix8Core:
+    def __init__(self, model_config):
+        self.cp_mapping = model_config.mapping
+        self.tp_mapping = _helix_tp_mapping(self.cp_mapping)
+        self.dims = _weights.dims(self)
+        self.rope_positions = model_config.max_seq_len + _ROPE_HEADROOM
+
+    def post_load_weights(self):
+        self._layers = _layer_views(self)
+        self._rt = _build_runtime(self)
 """
 
 
@@ -231,11 +241,17 @@ def _fake_modeling(source: str):
 
 
 def _patch_getsource(monkeypatch, modeling, source):
+    core = source.split("class KimiK31ProNvfp4Sm107Helix8Core")[1]
     parts = {
         modeling.DecodeTarget.forward: source.split("def mla_generate")[0],
         modeling.mla_generate: "def mla_generate"
         + source.split("def mla_generate")[1].split("def _mla_generation")[0],
-        modeling._mla_generation: "def _mla_generation" + source.split("def _mla_generation")[1],
+        modeling._mla_generation: "def _mla_generation"
+        + source.split("def _mla_generation")[1].split("class ")[0],
+        modeling.KimiK31ProNvfp4Sm107Helix8Core.__init__: core.split("def post_load_weights")[0],
+        modeling.KimiK31ProNvfp4Sm107Helix8Core.post_load_weights: core.split(
+            "def post_load_weights"
+        )[1],
     }
     monkeypatch.setattr(inspect, "getsource", lambda fn: parts[fn])
 
@@ -259,6 +275,11 @@ def test_check_composition_accepts_production_shape(monkeypatch):
         ("_idx_insert(i,", "_idx_write(i,", "_idx_insert"),
         ("rubin_dflash2_helix_combine(", "helix_combine(", "rubin_dflash2_helix_combine"),
         ("_mla_helix_mask(", "_mask(", "_mla_helix_mask"),
+        ("_helix_tp_mapping(self.cp_mapping)", "self.cp_mapping", "_helix_tp_mapping"),
+        ("_weights.dims(self)", "_weights.sizes(self)", "dims"),
+        ("+ _ROPE_HEADROOM", "+ 0", "_ROPE_HEADROOM"),
+        ("_layer_views(self)", "_views(self)", "_layer_views"),
+        ("_build_runtime(self)", "_runtime(self)", "_build_runtime"),
     ],
 )
 def test_check_composition_fails_on_renamed_production_call(monkeypatch, old, new, match):
@@ -379,3 +400,79 @@ def test_stages_call_production_sub_functions_on_staged_intermediates(monkeypatc
     assert log[: len(projection_calls)] == projection_calls
     assert log[-2] == generation
     assert log[-1] == ("output", "out", 8, None)
+
+
+class _FakeMeshTopology:
+    _MESH_DIM_CACHE_PREFIX = "_memo_"
+
+    def __init__(self, rank):
+        self.rank = rank
+
+    @property
+    def cp_group_name(self):
+        return self._memo_cp[3]
+
+
+def _fake_device_mesh(monkeypatch):
+    mesh = types.ModuleType("tensorrt_llm._torch.device_mesh")
+    mesh.DeviceMeshTopologyImpl = _FakeMeshTopology
+    mesh.SingleProcessGroup = type("SingleProcessGroup", (), {})
+    for name in ("tensorrt_llm", "tensorrt_llm._torch"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, mesh.__name__, mesh)
+    return mesh
+
+
+def _tp8(built, ranks=range(8), rank=3):
+    return types.SimpleNamespace(
+        build_mesh=lambda: built.append(True),
+        tp_group_pg="tp8_pg",
+        tp_rank=rank,
+        tp_group=list(ranks),
+        tp_group_name="tp8",
+    )
+
+
+def test_torchrun_pins_the_cp_mapping_to_the_tp8_mesh_group(monkeypatch):
+    torch = pytest.importorskip("torch")
+    mesh = _fake_device_mesh(monkeypatch)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+    registered = []
+    monkeypatch.setattr(prod, "_register_host_pg", lambda t: registered.append(t))
+    built = []
+    cp = _FakeMeshTopology(rank=3)
+    launch = prod._bind_torch_groups(torch, cp, _tp8(built))
+    assert built == [True] and registered == [torch]
+    assert cp._memo_cp == ("tp8_pg", 3, list(range(8)), "tp8")
+    assert isinstance(cp._memo_tp[0], mesh.SingleProcessGroup)
+    assert cp._memo_tp[1:] == (0, [3], "")
+    assert launch["launcher"].startswith("torchrun") and launch["cp_group_name"] == "tp8"
+
+
+@pytest.mark.parametrize(("ranks", "rank"), [(range(4), 3), (range(8), 2)])
+def test_torchrun_rejects_a_mesh_without_the_helix8_group(monkeypatch, ranks, rank):
+    torch = pytest.importorskip("torch")
+    _fake_device_mesh(monkeypatch)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+    monkeypatch.setattr(prod, "_register_host_pg", lambda t: None)
+    with pytest.raises(RuntimeError, match="TP8 mesh group"):
+        prod._bind_torch_groups(torch, _FakeMeshTopology(rank=3), _tp8([], ranks, rank))
+
+
+def _mapping(cp_group, cp_rank, tp_group, tp_size, tp_rank=0):
+    return types.SimpleNamespace(
+        rank=3, cp_group=cp_group, cp_rank=cp_rank, tp_group=tp_group, tp_size=tp_size,
+        tp_rank=tp_rank,
+    )
+
+
+def test_check_groups_accepts_the_helix8_groups_and_rejects_a_lost_pin():
+    cp = _mapping(list(range(8)), 3, [3], 1)
+    tp = _mapping([], 0, list(range(8)), 8, tp_rank=3)
+    prod._check_groups(cp, tp, cp)
+    with pytest.raises(RuntimeError, match="CP mapping groups"):
+        prod._check_groups(cp, tp, _mapping([3], 0, [3], 1))
+    with pytest.raises(RuntimeError, match="repurposed TP group"):
+        prod._check_groups(cp, _mapping([], 0, [3], 1, tp_rank=3))

@@ -25,8 +25,8 @@ heads' partials over the 8 CP ranks, LSE merge, the helix mask), the sigmoid gat
 ``o_proj`` partial.
 
 The holder is the smallest production core: the target's ``weights.dims`` over a one-layer K3.1
-text config (layer 0 MLA) with the helix mapping (world 8, CP 8 HELIX, MoE TP2 x EP4), its MLA
-and mix rows of ``weights.w1_rows`` filled through the production ``weights.fill_table`` from
+text config (its only layer, index ``LAYER_IDX`` = 0, is the MLA + DSA layer) with the helix
+mapping (world 8, CP 8 HELIX, MoE TP2 x EP4), its MLA and mix rows of ``weights.w1_rows`` filled through the production ``weights.fill_table`` from
 synthetic BF16 checkpoint tensors (Q-A / KV-A fusion, KV-B regroup, the indexer's wk / weights_proj
 concatenation and FP32 casts), the production ``_layer_views`` / ``_build_runtime`` (the TP8
 all-reduce / Lamport / latent workspaces, streams, identity RoPE table, the CP mapping) and the
@@ -46,6 +46,21 @@ Stages split ``mla_generate`` at its production sub-functions on prestaged inter
 ``projection`` (``_mla_project``, q_b, ``_idx_keys``, ``_idx_queries``, ``_idx_insert``,
 ``rubin_idx_weights``), ``attention`` (``_mla_generation``: query absorption + RoPE, Top-K,
 sparse MLA, W_UV, Helix combine) and ``output`` (``_mla_output``).
+
+Launch: the weekly layout, ``torchrun`` 2 nodes x 4 ranks with ``TLLM_DISABLE_MPI=1``, and
+MPI (``srun --mpi=pmix`` / ``mpirun``) both work.  Under torchrun the ``Mapping`` objects are
+``DeviceMeshTopology``: the device mesh is built from the repurposed TP8 mapping (pp 1 x MoE TP2 x
+EP4 x cp 1, the 8 ranks), the host process group is registered for the C++ NCCL communicators
+(``init_pg``, as ``TorchDist`` does) and the CP mapping's ``cp`` / ``tp`` groups are pinned to
+the 8-rank group and to this rank alone, the groups ``MpiTopology`` gives that mapping.  One
+device mesh cannot carry both views (CP8 x MoE TP2 x EP4 would be 64 ranks).
+
+CUDA graphs: a ``cuda_graph=true`` row prepares the engine's CUDA-graph metadata
+(``create_cuda_graph_metadata`` on private ``Buffers``, as the graph runner's warm-up and capture
+do), so ``st.cuda_graph`` is set and ``chain()`` runs ``mla_generate``'s graph-step stream plan
+(the indexer on ``rt.idx_stream``, q_b on ``rt.fork_stream``) under the harness's graph capture.
+``stages()`` call the sub-functions in the eager order on the current stream, so the stage sum
+does not show the overlap.  A ``cuda_graph=false`` row measures the eager branch.
 """
 
 from __future__ import annotations
@@ -118,6 +133,12 @@ _COMPOSITION = (
     ("mla_generate", "_mla_output(L, x, out, n, gate)"),
     ("_mla_generation", "rubin_dflash2_helix_combine("),
     ("_mla_generation", "_mla_helix_mask("),
+    # The holder build() replaces: the core's fields and its post-load runtime.
+    ("KimiK31ProNvfp4Sm107Helix8Core.__init__", "_helix_tp_mapping(self.cp_mapping)"),
+    ("KimiK31ProNvfp4Sm107Helix8Core.__init__", "_weights.dims(self)"),
+    ("KimiK31ProNvfp4Sm107Helix8Core.__init__", "_ROPE_HEADROOM"),
+    ("KimiK31ProNvfp4Sm107Helix8Core.post_load_weights", "_layer_views(self)"),
+    ("KimiK31ProNvfp4Sm107Helix8Core.post_load_weights", "_build_runtime(self)"),
 )
 
 
@@ -203,9 +224,10 @@ def check_composition(modeling: Any) -> None:
 
 
 def text_config(modeling: Any, max_position_embeddings: int) -> dict[str, Any]:
-    """One-layer K3.1 text config (layer 1 MLA + DSA indexer) from the target's constants.
+    """One-layer K3.1 text config whose only layer (``LAYER_IDX`` = 0) is MLA + DSA indexer.
 
     The values come from ``_K31`` / ``_K31_KDA`` / ``_K31_DSA`` of the target's modeling.py.
+    ``full_attn_layers`` / ``dsa_layers`` number layers from 1, so they name it ``LAYER_IDX + 1``.
     """
     k31, kda, dsa = dict(modeling._K31), dict(modeling._K31_KDA), dict(modeling._K31_DSA)
     return {
@@ -329,11 +351,87 @@ def _helix_mapping(ctx: Any) -> Any:
     )
 
 
+#: Set once the torch host process group is registered for the C++ NCCL communicators.
+_HOST_PG_READY: list[bool] = []
+
+
+def _register_host_pg(torch: Any) -> None:
+    """``init_pg`` of the world and node-local groups, as ``TorchDist.__init__`` does under Ray."""
+    if _HOST_PG_READY:
+        return
+    import socket
+
+    import torch.distributed as dist
+
+    from tensorrt_llm._utils import torch_pybind11_abi
+    from tensorrt_llm.bindings.internal.process_group import init_pg
+
+    hosts = [None] * dist.get_world_size()
+    dist.all_gather_object(hosts, socket.gethostname())
+    local = None
+    for host in dict.fromkeys(hosts):
+        ranks = [r for r, h in enumerate(hosts) if h == host]
+        group = dist.new_group(ranks=ranks, backend="cuda:nccl,cpu:gloo")
+        if dist.get_rank() in ranks:
+            local = group
+    init_pg(dist.group.WORLD, local, torch_pybind11_abi())
+    _HOST_PG_READY.append(True)
+
+
+def _bind_torch_groups(torch: Any, cp_mapping: Any, tp_mapping: Any) -> dict[str, Any]:
+    """Give the two helix mappings their MPI-topology groups under torchrun (no MPI).
+
+    The device mesh is built from ``tp_mapping`` (the repurposed TP8: pp 1 x MoE TP2 x EP4 x cp 1),
+    so its own groups resolve from the mesh.  ``cp_mapping`` (TP 1, CP 8) reads ``cp`` as the
+    8-rank group and ``tp`` as this rank alone, pinned in the mapping's mesh-dim memo.
+    """
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl, SingleProcessGroup
+
+    if not dist.is_initialized() or dist.get_world_size() != WORLD_SIZE:
+        raise RuntimeError(
+            f"{RECIPE.name}: torchrun needs torch.distributed over {WORLD_SIZE} ranks"
+        )
+    prefix = getattr(DeviceMeshTopologyImpl, "_MESH_DIM_CACHE_PREFIX", None)
+    if not isinstance(cp_mapping, DeviceMeshTopologyImpl) or prefix is None:
+        raise RuntimeError(f"{RECIPE.name}: tensorrt_llm's DeviceMeshTopology changed")
+    tp_mapping.build_mesh()
+    group = (
+        tp_mapping.tp_group_pg,
+        tp_mapping.tp_rank,
+        list(tp_mapping.tp_group),
+        tp_mapping.tp_group_name,
+    )
+    if group[2] != list(range(WORLD_SIZE)) or group[1] != cp_mapping.rank:
+        raise RuntimeError(f"{RECIPE.name}: the TP8 mesh group is {group[2]} at rank {group[1]}")
+    setattr(cp_mapping, f"{prefix}cp", group)
+    setattr(cp_mapping, f"{prefix}tp", (SingleProcessGroup(), 0, [cp_mapping.rank], ""))
+    _register_host_pg(torch)
+    return {
+        "launcher": "torchrun (TLLM_DISABLE_MPI=1, DeviceMeshTopology)",
+        "cp_group_name": cp_mapping.cp_group_name,
+        "tp_group_name": tp_mapping.tp_group_name,
+    }
+
+
+def _check_groups(cp_mapping: Any, tp_mapping: Any, *mappings: Any) -> None:
+    """Raise unless every mapping the module reads has the helix8 CP / TP groups."""
+    ranks = list(range(WORLD_SIZE))
+    for m in (cp_mapping, *mappings):
+        got = (list(m.cp_group), m.cp_rank, list(m.tp_group), m.tp_size)
+        if got != (ranks, cp_mapping.rank, [cp_mapping.rank], 1):
+            raise RuntimeError(f"{RECIPE.name}: CP mapping groups {got}")
+    if list(tp_mapping.tp_group) != ranks or tp_mapping.tp_rank != cp_mapping.rank:
+        raise RuntimeError(f"{RECIPE.name}: repurposed TP group {list(tp_mapping.tp_group)}")
+
+
 def build(run: Any, ctx: Any) -> Any:
     import torch
 
     from tensorrt_llm._torch.attention.backends.interface import KVCacheParams
     from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
+    from tensorrt_llm._torch.memory_buffer_utils import Buffers
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.utils import helix_local_len as trt_helix_local_len
@@ -371,12 +469,12 @@ def build(run: Any, ctx: Any) -> Any:
     batch, kv_len = plan["batch"], plan["kv_len"]
 
     cfg = KimiLinearConfig(**text_config(modeling, plan["max_seq_len"]), torch_dtype=torch.bfloat16)
-    if mpi_disabled():
-        raise RuntimeError(
-            f"{RECIPE.name}: helix8 needs the MPI topology (the torchrun device mesh has no "
-            "helix CP + repurposed-TP layout); launch the 8 ranks with srun --mpi=pmix / mpirun"
-        )
     cp_mapping = _helix_mapping(ctx)
+    tp_mapping = modeling._helix_tp_mapping(cp_mapping)
+    if mpi_disabled():
+        launch = _bind_torch_groups(torch, cp_mapping, tp_mapping)
+    else:
+        launch = {"launcher": "mpi (MpiTopology)"}
     sparse = DeepSeekSparseAttentionConfig(
         **config_module.dsa_model_defaults()["sparse_attention_config"]
     )
@@ -394,7 +492,7 @@ def build(run: Any, ctx: Any) -> Any:
         model_config=model_config,
         eps=float(cfg.rms_norm_eps),
         cp_mapping=cp_mapping,
-        tp_mapping=modeling._helix_tp_mapping(cp_mapping),
+        tp_mapping=tp_mapping,
     )
     d = weights.dims(core)
     if d.mla_layers != (LAYER_IDX,) or d.mla_heads != MODEL_HEADS or d.helix_cp != HELIX_CP:
@@ -485,6 +583,11 @@ def build(run: Any, ctx: Any) -> Any:
         mapping=cp_mapping,
         sparse_attention_config=sparse,
     )
+    graph_step = bool(case_value(run.case, "cuda_graph"))
+    if graph_step:
+        metadata = metadata.create_cuda_graph_metadata(
+            batch, False, 0, Buffers(), forward_scratch_buffers=Buffers()
+        )
     # The engine's helix hand-off (decoder inputs: global position, inactive-rank flag), then prepare.
     metadata.update_helix_param(
         helix_position_offsets=[plan["position"]] * batch,
@@ -498,6 +601,13 @@ def build(run: Any, ctx: Any) -> Any:
     if rt.ks_ws is None and metadata.key_shard_world > 1:
         rt = rt._replace(ks_ws=modeling._key_shard_ws(core.tp_mapping, metadata))
     st = modeling._build_step_args(metadata, None, rt.dsa_pools, decode=True)
+    if bool(st.cuda_graph) != graph_step:
+        raise RuntimeError(
+            f"{RECIPE.name}: st.cuda_graph={st.cuda_graph}, row cuda_graph={graph_step}"
+        )
+    _check_groups(
+        cp_mapping, core.tp_mapping, rt.cp_mapping, getattr(metadata, "mapping", cp_mapping)
+    )
     torch.cuda.synchronize(device)
 
     return ModuleHandle(
@@ -535,10 +645,15 @@ def build(run: Any, ctx: Any) -> Any:
                 if cp_mapping.cp_config.get("use_nccl_for_alltoall", True)
                 else "fifo",
                 "tp_size_repurposed": core.tp_mapping.tp_size,
+                "cp_group": list(rt.cp_mapping.cp_group),
+                **launch,
             },
             "key_shard_world": int(metadata.key_shard_world),
             "key_shard_next_n": int(st.dsa.ks_next_n),
             "cuda_graph_step": bool(st.cuda_graph),
+            "measured_branch": "mla_generate graph step (idx_stream / fork_stream)"
+            if st.cuda_graph
+            else "mla_generate eager step",
         },
     )
 

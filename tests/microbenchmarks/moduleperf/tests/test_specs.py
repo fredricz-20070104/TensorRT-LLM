@@ -213,7 +213,8 @@ def test_module_rows_name_their_paired_subgraph_row_and_every_difference(module_
         assert match, f"{row['case_id']}: notes must name the paired v2_subgraph case_id"
         paired = subgraph.get(match.group(1))
         assert paired is not None, f"{row['case_id']}: no v2_subgraph row {match.group(1)}"
-        assert paired["model"] == row["model"] and paired["module"] == row["module"]
+        # A different model (e.g. a helix target vs the default one) is a difference named below.
+        assert paired["module"] == row["module"]
         for column, value in row.items():
             if column not in _UNPAIRED_COLUMNS and value != paired[column]:
                 assert f"{column} {value} vs {paired[column]}" in row["notes"], (
