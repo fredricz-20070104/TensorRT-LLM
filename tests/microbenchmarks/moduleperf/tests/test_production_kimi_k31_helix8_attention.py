@@ -382,7 +382,7 @@ def test_stages_call_production_sub_functions_on_staged_intermediates(monkeypatc
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     log = []
     modeling = _fake_stage_modeling(log)
-    st = types.SimpleNamespace(num_tokens=8, num_contexts=0, num_generations=8)
+    st = types.SimpleNamespace(num_tokens=8, num_contexts=0, num_generations=8, cuda_graph=False)
     x = torch.zeros(8, 2)
     inputs = InputPack(tensors={"hidden_states": x}, metadata={}, seed=0)
     layer = types.SimpleNamespace(q_b="L.q_b")
@@ -407,6 +407,45 @@ def test_stages_call_production_sub_functions_on_staged_intermediates(monkeypatc
     assert log[: len(projection_calls)] == projection_calls
     assert log[-2] == generation
     assert log[-1] == ("output", "out", 8, None)
+
+
+def test_graph_step_stages_join_the_fork_stream_inside_each_stage(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    events = []
+
+    class _Event:
+        def __init__(self, name="stage"):
+            self.name = name
+
+        def record(self):
+            events.append(("record", self.name))
+
+        def wait(self):
+            events.append(("wait", self.name))
+
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: "main")
+    log = []
+    modeling = _fake_stage_modeling(log)
+    staged_gate = ("g", _Event("staging"))
+    modeling._mla_generation = lambda *a: (log.append("generation"), ("out", staged_gate))[1]
+    fork = types.SimpleNamespace(wait_stream=lambda s: events.append(("fork_waits", s)))
+    st = types.SimpleNamespace(num_tokens=8, num_contexts=0, num_generations=8, cuda_graph=True)
+    inputs = InputPack(tensors={"hidden_states": torch.zeros(8, 2)}, metadata={}, seed=0)
+    handle = _handle(modeling, st, types.SimpleNamespace(q_b="L.q_b"))
+    handle.state["rt"] = types.SimpleNamespace(fork_stream=fork)
+    _, attention, output = (stage.call for stage in prod.stages(handle, inputs))
+    events.clear()
+    attention()
+    # The fork stream joins the stage's stream before, and g's event joins it after.
+    assert events == [("fork_waits", "main"), ("wait", "staging")]
+    events.clear()
+    assert output() == "y"
+    # The output stage waits on an event recorded in its own launch, not the staging step's.
+    gate = log[-1][3]
+    assert events == [("record", "stage")]
+    assert gate[0] == "g" and gate[1].name == "stage"
 
 
 class _FakeMeshTopology:

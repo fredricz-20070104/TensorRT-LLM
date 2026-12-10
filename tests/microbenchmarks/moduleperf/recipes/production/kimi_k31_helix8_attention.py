@@ -684,7 +684,14 @@ def build(run: Any, ctx: Any) -> Any:
             "model": MODEL,
             "stages": list(RECIPE.stages),
             "geometry": dict(GEOMETRY),
-            "step": dict(plan),
+            "step": {
+                **plan,
+                "cuda_graph_step": bool(st.cuda_graph),
+                "measured_branch": "graph step (idx_stream / fork_stream)"
+                if st.cuda_graph
+                else "eager step",
+                **{k: v for k, v in launch.items() if isinstance(v, (bool, int, float, str))},
+            },
             "weight_semantics": RECIPE.weight_semantics,
             "weight_seed": seed,
             "production_module": f"{_TARGET}.modeling.mla_generate",
@@ -733,6 +740,9 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     check = _self_check(handle, hidden)
     if isinstance(handle.introspection, dict):
         handle.introspection["self_check"] = check
+        actual = handle.introspection.get("actual_config")
+        if isinstance(actual, dict):
+            actual.update({f"self_check_{k}": v for k, v in check.items() if k != "shape"})
     return InputPack(
         tensors={"hidden_states": hidden},
         metadata={"rows": plan["batch"], "input_seed": seed, "self_check": check},
@@ -777,6 +787,13 @@ def _rope_bufs(torch: Any, modeling: Any, x: Any, st: Any) -> tuple:
     )
 
 
+def _attention(torch: Any, modeling: Any, layer: Any, x: Any, staged: tuple, st: Any, rt: Any):
+    """``_mla_generation`` after ``mla_generate``'s fork: graph steps join the fork stream first."""
+    if st.cuda_graph:
+        rt.fork_stream.wait_stream(torch.cuda.current_stream())
+    return modeling._mla_generation(layer, LAYER_IDX, x, *staged, st, rt)
+
+
 def _composed(handle: Any, x: Any) -> Any:
     import torch
 
@@ -785,9 +802,7 @@ def _composed(handle: Any, x: Any) -> Any:
     n = st.num_tokens
     q, latent, q8, w = _projection(modeling, layer, x, st, rt)
     bufs = _rope_bufs(torch, modeling, x, st)
-    out, gate = modeling._mla_generation(
-        layer, LAYER_IDX, x, q[:n], latent[:n], q8, w, bufs, st, rt
-    )
+    out, gate = _attention(torch, modeling, layer, x, (q[:n], latent[:n], q8, w, bufs), st, rt)
     return modeling._mla_output(layer, x, out, n, gate)
 
 
@@ -826,17 +841,27 @@ def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
     with torch.inference_mode():
         q, latent, q8, w = projection()
         bufs = _rope_bufs(torch, modeling, x, st)
-    q_n, latent_n = q[:n], latent[:n]
+    staged = (q[:n], latent[:n], q8, w, bufs)
 
     def attention() -> Any:
-        return modeling._mla_generation(layer, LAYER_IDX, x, q_n, latent_n, q8, w, bufs, st, rt)
+        # A graph step leaves g on the fork stream: join it so a stage capture ends joined.
+        out, gate = _attention(torch, modeling, layer, x, staged, st, rt)
+        if gate is not None:
+            gate[1].wait()
+        return out, gate
 
     with torch.inference_mode():
         out, gate = attention()
     torch.cuda.synchronize(s["device"])
+    # The staged g's event belongs to the staging step; the output stage records its own one, so
+    # the gate's wait stays inside the stage's own launch (or capture).
+    g_ready = None if gate is None else torch.cuda.Event()
 
     def output() -> Any:
-        return modeling._mla_output(layer, x, out, n, gate)
+        if g_ready is None:
+            return modeling._mla_output(layer, x, out, n, None)
+        g_ready.record()
+        return modeling._mla_output(layer, x, out, n, (gate[0], g_ready))
 
     return (
         ChainStage("projection", projection),
