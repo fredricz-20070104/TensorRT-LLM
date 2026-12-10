@@ -231,6 +231,9 @@ class KimiK31ProNvfp4Sm107Helix8Core:
     def post_load_weights(self):
         self._layers = _layer_views(self)
         self._rt = _build_runtime(self)
+
+def _build_runtime(core):
+    latent_ws = rubin_latent_ar_workspace(core.tp_mapping, 8, d.latent, 128, 6291456)
 """
 
 
@@ -241,7 +244,9 @@ def _fake_modeling(source: str):
 
 
 def _patch_getsource(monkeypatch, modeling, source):
-    core = source.split("class KimiK31ProNvfp4Sm107Helix8Core")[1]
+    core, runtime = source.split("class KimiK31ProNvfp4Sm107Helix8Core")[1].split(
+        "def _build_runtime"
+    )
     parts = {
         modeling.DecodeTarget.forward: source.split("def mla_generate")[0],
         modeling.mla_generate: "def mla_generate"
@@ -252,6 +257,7 @@ def _patch_getsource(monkeypatch, modeling, source):
         modeling.KimiK31ProNvfp4Sm107Helix8Core.post_load_weights: core.split(
             "def post_load_weights"
         )[1],
+        modeling._build_runtime: "def _build_runtime" + runtime,
     }
     monkeypatch.setattr(inspect, "getsource", lambda fn: parts[fn])
 
@@ -280,6 +286,7 @@ def test_check_composition_accepts_production_shape(monkeypatch):
         ("+ _ROPE_HEADROOM", "+ 0", "_ROPE_HEADROOM"),
         ("_layer_views(self)", "_views(self)", "_layer_views"),
         ("_build_runtime(self)", "_runtime(self)", "_build_runtime"),
+        ("rubin_latent_ar_workspace(", "rubin_latent_ws(", "rubin_latent_ar_workspace"),
     ],
 )
 def test_check_composition_fails_on_renamed_production_call(monkeypatch, old, new, match):
@@ -476,3 +483,30 @@ def test_check_groups_accepts_the_helix8_groups_and_rejects_a_lost_pin():
         prod._check_groups(cp, tp, _mapping([3], 0, [3], 1))
     with pytest.raises(RuntimeError, match="repurposed TP group"):
         prod._check_groups(cp, _mapping([], 0, [3], 1, tp_rank=3))
+
+
+def _latent_ws_modeling(monkeypatch, mla_source="return out"):
+    modeling = types.SimpleNamespace(rubin_latent_ar_workspace=lambda mapping: "ws")
+    for name in prod._MLA_FUNCTIONS:
+        setattr(modeling, name, (lambda: None).__get__(name))
+    modeling._build_runtime = lambda core: types.SimpleNamespace(
+        moe_comm=types.SimpleNamespace(latent_ws=modeling.rubin_latent_ar_workspace(core))
+    )
+    sources = {getattr(modeling, n): f"def {n}():\n    {mla_source}" for n in prod._MLA_FUNCTIONS}
+    monkeypatch.setattr(inspect, "getsource", lambda fn: sources[fn])
+    return modeling
+
+
+def test_torchrun_runtime_leaves_out_only_the_moe_latent_workspace(monkeypatch):
+    modeling = _latent_ws_modeling(monkeypatch)
+    build_ws = modeling.rubin_latent_ar_workspace
+    rt = prod._runtime_without_latent_ws(modeling, "core")
+    assert rt.moe_comm.latent_ws is None
+    assert modeling.rubin_latent_ar_workspace is build_ws
+    assert modeling._build_runtime("core").moe_comm.latent_ws == "ws"
+
+
+def test_torchrun_runtime_fails_when_attention_reads_the_latent_workspace(monkeypatch):
+    modeling = _latent_ws_modeling(monkeypatch, "return rt.moe_comm.latent_ws")
+    with pytest.raises(RuntimeError, match="latent workspace"):
+        prod._runtime_without_latent_ws(modeling, "core")

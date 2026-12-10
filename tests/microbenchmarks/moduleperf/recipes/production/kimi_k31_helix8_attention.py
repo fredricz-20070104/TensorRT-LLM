@@ -26,10 +26,10 @@ heads' partials over the 8 CP ranks, LSE merge, the helix mask), the sigmoid gat
 
 The holder is the smallest production core: the target's ``weights.dims`` over a one-layer K3.1
 text config (its only layer, index ``LAYER_IDX`` = 0, is the MLA + DSA layer) with the helix
-mapping (world 8, CP 8 HELIX, MoE TP2 x EP4), its MLA and mix rows of ``weights.w1_rows`` filled through the production ``weights.fill_table`` from
-synthetic BF16 checkpoint tensors (Q-A / KV-A fusion, KV-B regroup, the indexer's wk / weights_proj
-concatenation and FP32 casts), the production ``_layer_views`` / ``_build_runtime`` (the TP8
-all-reduce / Lamport / latent workspaces, streams, identity RoPE table, the CP mapping) and the
+mapping (world 8, CP 8 HELIX, MoE TP2 x EP4), its MLA and mix rows of ``weights.w1_rows`` filled
+through the production ``weights.fill_table`` from synthetic BF16 checkpoint tensors (Q-A / KV-A
+fusion, KV-B regroup, the indexer's wk / weights_proj concatenation and FP32 casts), the
+production ``_layer_views`` / ``_build_runtime`` (the TP8 all-reduce / Lamport / latent workspaces, streams, identity RoPE table, the CP mapping) and the
 step state of ``DecodeTarget.forward``: ``rt.dsa_pools.bind``, ``_key_shard_ws`` and
 ``_build_step_args(decode=True)``.  The layer-0 MLP rows are left out (``moe_layers`` and
 ``dense_layers`` emptied), so no MLP weight is read.
@@ -53,7 +53,9 @@ MPI (``srun --mpi=pmix`` / ``mpirun``) both work.  Under torchrun the ``Mapping`
 EP4 x cp 1, the 8 ranks), the host process group is registered for the C++ NCCL communicators
 (``init_pg``, as ``TorchDist`` does) and the CP mapping's ``cp`` / ``tp`` groups are pinned to
 the 8-rank group and to this rank alone, the groups ``MpiTopology`` gives that mapping.  One
-device mesh cannot carry both views (CP8 x MoE TP2 x EP4 would be 64 ranks).
+device mesh cannot carry both views (CP8 x MoE TP2 x EP4 would be 64 ranks).  The MoE latent
+all-reduce workspace (``rubin_latent_ar_workspace``) is MPI-only in production (``comm.py2f()``),
+so under torchrun ``_build_runtime`` runs without it; attention never reads it.
 
 CUDA graphs: a ``cuda_graph=true`` row prepares the engine's CUDA-graph metadata
 (``create_cuda_graph_metadata`` on private ``Buffers``, as the graph runner's warm-up and capture
@@ -117,7 +119,8 @@ _MIX_ROWS = (
     "mlp_res_norm",
 )
 
-#: Production calls ``chain`` / ``stages`` rely on; build() fails loudly when one is renamed or dropped.
+#: Production calls ``chain`` / ``stages`` rely on; build() fails loudly when one is renamed or
+#: dropped.
 _COMPOSITION = (
     ("DecodeTarget.forward", "rt.dsa_pools.bind("),
     ("DecodeTarget.forward", "_key_shard_ws("),
@@ -139,6 +142,7 @@ _COMPOSITION = (
     ("KimiK31ProNvfp4Sm107Helix8Core.__init__", "_ROPE_HEADROOM"),
     ("KimiK31ProNvfp4Sm107Helix8Core.post_load_weights", "_layer_views(self)"),
     ("KimiK31ProNvfp4Sm107Helix8Core.post_load_weights", "_build_runtime(self)"),
+    ("_build_runtime", "rubin_latent_ar_workspace("),
 )
 
 
@@ -415,6 +419,40 @@ def _bind_torch_groups(torch: Any, cp_mapping: Any, tp_mapping: Any) -> dict[str
     }
 
 
+#: ``mla_generate`` and its sub-functions; none may read the MoE latent all-reduce workspace.
+_MLA_FUNCTIONS = (
+    "mla_generate",
+    "_mla_project",
+    "_idx_keys",
+    "_idx_queries",
+    "_idx_insert",
+    "_mla_generation",
+    "_mla_output",
+)
+
+
+def _runtime_without_latent_ws(modeling: Any, core: Any) -> Any:
+    """``_build_runtime`` under torchrun, with the MoE latent all-reduce workspace left out.
+
+    ``rubin_latent_ar_workspace`` hands ``comm.py2f()`` and ``comm.Barrier()`` of an MPI
+    communicator to ``McastGPUBuffer`` and has no ProcessGroup branch, so it cannot run with
+    ``TLLM_DISABLE_MPI=1``.  Only the MoE reads ``moe_comm.latent_ws``; ``mla_generate`` and its
+    sub-functions never do (checked on their source), and the holder has no MoE layer.
+    """
+    for name in _MLA_FUNCTIONS:
+        if "latent_ws" in inspect.getsource(getattr(modeling, name)):
+            raise RuntimeError(f"{RECIPE.name}: {name} now reads the MoE latent workspace")
+    build_ws = modeling.rubin_latent_ar_workspace
+    modeling.rubin_latent_ar_workspace = lambda *args, **kwargs: None
+    try:
+        rt = modeling._build_runtime(core)
+    finally:
+        modeling.rubin_latent_ar_workspace = build_ws
+    if rt.moe_comm.latent_ws is not None:
+        raise RuntimeError(f"{RECIPE.name}: _build_runtime built the latent workspace elsewhere")
+    return rt
+
+
 def _check_groups(cp_mapping: Any, tp_mapping: Any, *mappings: Any) -> None:
     """Raise unless every mapping the module reads has the helix8 CP / TP groups."""
     ranks = list(range(WORLD_SIZE))
@@ -529,7 +567,12 @@ def build(run: Any, ctx: Any) -> Any:
     )
     core.rope_positions = plan["max_seq_len"] + modeling._ROPE_HEADROOM
     layer = modeling._layer_views(core)[LAYER_IDX].mla
-    rt = modeling._build_runtime(core)
+    if mpi_disabled():
+        rt = _runtime_without_latent_ws(modeling, core)
+        launch["moe_latent_ar_workspace"] = "not built (MPI-only rubin_latent_ar_workspace)"
+    else:
+        rt = modeling._build_runtime(core)
+        launch["moe_latent_ar_workspace"] = "built"
 
     manager = hooks.kv_cache_manager_cls(
         mamba_params=MambaKVCacheParams(
@@ -588,7 +631,8 @@ def build(run: Any, ctx: Any) -> Any:
         metadata = metadata.create_cuda_graph_metadata(
             batch, False, 0, Buffers(), forward_scratch_buffers=Buffers()
         )
-    # The engine's helix hand-off (decoder inputs: global position, inactive-rank flag), then prepare.
+    # The engine's helix hand-off (decoder inputs: global position, inactive-rank flag), then
+    # prepare.
     metadata.update_helix_param(
         helix_position_offsets=[plan["position"]] * batch,
         helix_is_inactive_rank=[plan["inactive"]] * batch,
