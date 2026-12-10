@@ -48,15 +48,16 @@ Stages split ``mla_generate`` at its production sub-functions on prestaged inter
 ``rubin_idx_weights``), ``attention`` (``_mla_generation``: query absorption + RoPE, Top-K,
 sparse MLA, W_UV, Helix combine) and ``output`` (``_mla_output``).
 
-Launch: the weekly layout, ``torchrun`` 2 nodes x 4 ranks with ``TLLM_DISABLE_MPI=1``, and
-MPI (``srun --mpi=pmix`` / ``mpirun``) both work.  Under torchrun the ``Mapping`` objects are
-``DeviceMeshTopology``: the device mesh is built from the repurposed TP8 mapping (pp 1 x MoE TP2 x
-EP4 x cp 1, the 8 ranks), the host process group is registered for the C++ NCCL communicators
-(``init_pg``, as ``TorchDist`` does) and the CP mapping's ``cp`` / ``tp`` groups are pinned to
-the 8-rank group and to this rank alone, the groups ``MpiTopology`` gives that mapping.  One
-device mesh cannot carry both views (CP8 x MoE TP2 x EP4 would be 64 ranks).  The MoE latent
-all-reduce workspace (``rubin_latent_ar_workspace``) is MPI-only in production (``comm.py2f()``),
-so under torchrun ``_build_runtime`` runs without it; attention never reads it.
+Launch: the weekly layout, ``torchrun`` 2 nodes x 4 ranks with ``TLLM_DISABLE_MPI=1``, is the
+measured one; an MPI launch (``TLLM_DISABLE_MPI`` unset) uses the ``MpiTopology`` groups.  Under
+torchrun the ``Mapping`` objects are ``DeviceMeshTopology``: the device mesh is built from the
+repurposed TP8 mapping (pp 1 x MoE TP2 x EP4 x cp 1, the 8 ranks), the production ``TorchDist`` of
+both mappings registers the host process groups for the C++ NCCL communicators (its Ray node
+discovery replaced by a gather of the host names) and the CP mapping's ``cp`` / ``tp`` groups are
+pinned to the 8-rank group and to this rank alone, the groups ``MpiTopology`` gives that mapping.
+One device mesh cannot carry both views (CP8 x MoE TP2 x EP4 would be 64 ranks).  The MoE latent
+all-reduce workspace (``rubin_latent_ar_workspace``) is MPI-only in production (``comm.py2f()``), so
+under torchrun ``_build_runtime`` runs without it; attention never reads it.
 
 CUDA graphs: a ``cuda_graph=true`` row prepares the engine's CUDA-graph metadata
 (``create_cuda_graph_metadata`` on private ``Buffers``, as the graph runner's warm-up and capture
@@ -356,31 +357,38 @@ def _helix_mapping(ctx: Any) -> Any:
     )
 
 
-#: Set once the torch host process group is registered for the C++ NCCL communicators.
-_HOST_PG_READY: list[bool] = []
-
-
-def _register_host_pg(torch: Any) -> None:
-    """``init_pg`` of the world and node-local groups, as ``TorchDist.__init__`` does under Ray."""
-    if _HOST_PG_READY:
-        return
+def _cluster_info(dist_self: Any) -> list[tuple[str, int]]:
+    """``TorchDist._get_cluster_info`` without Ray: (host, CUDA device) of every rank."""
     import socket
 
+    import torch
     import torch.distributed as dist
 
-    from tensorrt_llm._utils import torch_pybind11_abi
-    from tensorrt_llm.bindings.internal.process_group import init_pg
+    if dist_self.cluster_info is None:
+        info = [None] * dist.get_world_size()
+        dist.all_gather_object(info, (socket.gethostname(), torch.cuda.current_device()))
+        dist_self.cluster_info = info
+    return dist_self.cluster_info
 
-    hosts = [None] * dist.get_world_size()
-    dist.all_gather_object(hosts, socket.gethostname())
-    local = None
-    for host in dict.fromkeys(hosts):
-        ranks = [r for r, h in enumerate(hosts) if h == host]
-        group = dist.new_group(ranks=ranks, backend="cuda:nccl,cpu:gloo")
-        if dist.get_rank() in ranks:
-            local = group
-    init_pg(dist.group.WORLD, local, torch_pybind11_abi())
-    _HOST_PG_READY.append(True)
+
+def _register_host_pg(torch: Any, *mappings: Any) -> None:
+    """Build the production ``TorchDist`` of each mapping (``Distributed.get`` caches it).
+
+    ``TorchDist`` registers the world / node-local host groups for the C++ NCCL communicators
+    (``init_pg``) and is what the cache manager's collectives use under ``TLLM_DISABLE_MPI=1``.
+    Its node discovery asks Ray (``ray.util.get_node_ip_address``), which torchrun does not
+    start, so the hosts come from a gather of the host names instead.
+    """
+    from tensorrt_llm._torch.distributed.communicator import Distributed, TorchDist
+
+    get_info = TorchDist._get_cluster_info
+    TorchDist._get_cluster_info = _cluster_info
+    try:
+        for mapping in mappings:
+            if not isinstance(Distributed.get(mapping), TorchDist):
+                raise RuntimeError(f"{RECIPE.name}: Distributed.get is not TorchDist (torchrun)")
+    finally:
+        TorchDist._get_cluster_info = get_info
 
 
 def _bind_torch_groups(torch: Any, cp_mapping: Any, tp_mapping: Any) -> dict[str, Any]:
@@ -412,7 +420,7 @@ def _bind_torch_groups(torch: Any, cp_mapping: Any, tp_mapping: Any) -> dict[str
         raise RuntimeError(f"{RECIPE.name}: the TP8 mesh group is {group[2]} at rank {group[1]}")
     setattr(cp_mapping, f"{prefix}cp", group)
     setattr(cp_mapping, f"{prefix}tp", (SingleProcessGroup(), 0, [cp_mapping.rank], ""))
-    _register_host_pg(torch)
+    _register_host_pg(torch, tp_mapping, cp_mapping)
     return {
         "launcher": "torchrun (TLLM_DISABLE_MPI=1, DeviceMeshTopology)",
         "cp_group_name": cp_mapping.cp_group_name,

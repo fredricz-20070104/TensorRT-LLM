@@ -446,11 +446,12 @@ def test_torchrun_pins_the_cp_mapping_to_the_tp8_mesh_group(monkeypatch):
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
     registered = []
-    monkeypatch.setattr(prod, "_register_host_pg", lambda t: registered.append(t))
+    monkeypatch.setattr(prod, "_register_host_pg", lambda *a: registered.append(a))
     built = []
     cp = _FakeMeshTopology(rank=3)
     launch = prod._bind_torch_groups(torch, cp, _tp8(built))
-    assert built == [True] and registered == [torch]
+    assert built == [True] and len(registered) == 1
+    assert registered[0][0] is torch and registered[0][2] is cp
     assert cp._memo_cp == ("tp8_pg", 3, list(range(8)), "tp8")
     assert isinstance(cp._memo_tp[0], mesh.SingleProcessGroup)
     assert cp._memo_tp[1:] == (0, [3], "")
@@ -463,7 +464,7 @@ def test_torchrun_rejects_a_mesh_without_the_helix8_group(monkeypatch, ranks, ra
     _fake_device_mesh(monkeypatch)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
-    monkeypatch.setattr(prod, "_register_host_pg", lambda t: None)
+    monkeypatch.setattr(prod, "_register_host_pg", lambda *a: None)
     with pytest.raises(RuntimeError, match="TP8 mesh group"):
         prod._bind_torch_groups(torch, _FakeMeshTopology(rank=3), _tp8([], ranks, rank))
 
