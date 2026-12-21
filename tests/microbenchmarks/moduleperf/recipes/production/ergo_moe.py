@@ -69,7 +69,10 @@ from moduleperf.recipes import production as _composition
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
 RECIPE_NAME = "ergo_moe_module"
-QUANT = "MXFP4"
+#: The case row's FP4 lane-selection label.  The recipe measures the production MXFP4
+#: experts (E2M1 codes + UE8M0 block scales).  MXFP4 needs SM>=100, the same as NVFP4,
+#: so the row uses ``NVFP4``: the only FP4 label the lane selector's ``FP4_SM_RANGE`` records.
+QUANT = "NVFP4"
 MODEL = "amazon_ergo"
 
 _FAMILY = "tensorrt_llm/_torch/modeling_v2/models/ergo"
