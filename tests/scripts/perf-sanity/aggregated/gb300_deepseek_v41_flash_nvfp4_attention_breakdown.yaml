@@ -45,7 +45,7 @@ server_configs:
   moe_config:
     backend: TRTLLM
   kv_cache_config:
-    dtype: fp8_ds_mla
+    dtype: fp8
     tokens_per_block: 128
     enable_block_reuse: false
     enable_swa_scratch_reuse: false
